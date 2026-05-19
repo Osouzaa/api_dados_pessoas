@@ -409,9 +409,7 @@ function Campaigns({ onOpenDetail }: { onOpenDetail: (cpf: string) => void }) {
                     <th>UF</th>
                     <th>Score tel.</th>
                     <th>Classificação</th>
-                    <th>Bases tel.</th>
                     <th>Score end.</th>
-                    <th>Bases end.</th>
                     <th></th>
                   </tr>
                 </thead>
@@ -426,9 +424,7 @@ function Campaigns({ onOpenDetail }: { onOpenDetail: (cpf: string) => void }) {
                       <td>{item.uf ?? '-'}</td>
                       <td>{item.score_telefone}</td>
                       <td><ClassBadge value={item.classificacao_telefone} /></td>
-                      <td>{item.bases_telefone ?? '-'}</td>
                       <td>{item.score_endereco}</td>
-                      <td>{item.bases_endereco ?? '-'}</td>
                       <td>
                         <button className="icon-button" title="Ver detalhes" onClick={() => onOpenDetail(item.cpf)}>
                           <Search size={16} />
