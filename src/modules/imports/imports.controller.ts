@@ -2,6 +2,8 @@ import {
   BadRequestException,
   Body,
   Controller,
+  Get,
+  Param,
   Post,
   UploadedFile,
   UseInterceptors,
@@ -16,11 +18,13 @@ import { ImportsService } from './imports.service';
 
 const UPLOAD_TEMP_DIR = join(process.cwd(), '.temp', 'imports');
 
-@Controller('imports')
+type TipoImportacao = 'COMPLETA' | 'INCREMENTAL';
+
+@Controller()
 export class ImportsController {
   constructor(private readonly importsService: ImportsService) {}
 
-  @Post('upload')
+  @Post(['imports/upload', 'api/municipes/importacao'])
   @UseInterceptors(
     FileInterceptor('file', {
       storage: diskStorage({
@@ -57,6 +61,8 @@ export class ImportsController {
   upload(
     @UploadedFile() file: Express.Multer.File,
     @Body('origem') origem?: string,
+    @Body('tipo_importacao') tipoImportacao?: TipoImportacao,
+    @Body('usuario_upload') usuarioUpload?: string,
   ) {
     if (!file) {
       throw new BadRequestException('Arquivo de importacao nao informado.');
@@ -66,6 +72,30 @@ export class ImportsController {
       throw new BadRequestException('Origem da importacao nao informada.');
     }
 
-    return this.importsService.importFile(file, origem);
+    return this.importsService.importFile(file, {
+      origem,
+      tipoImportacao: tipoImportacao ?? 'COMPLETA',
+      usuarioUpload: usuarioUpload ?? 'SISTEMA',
+    });
+  }
+
+  @Get('api/municipes/importacao/lotes')
+  listLotes() {
+    return this.importsService.listLotes();
+  }
+
+  @Get('api/municipes/importacao/lotes/:id_lote')
+  getLote(@Param('id_lote') idLote: string) {
+    return this.importsService.getLote(idLote);
+  }
+
+  @Post('api/municipes/importacao/lotes/:id_lote/reprocessar')
+  reprocessarLote(@Param('id_lote') idLote: string) {
+    return this.importsService.reprocessarLote(idLote);
+  }
+
+  @Post('api/municipes/consolidacao/reprocessar-tudo')
+  reprocessarTudo() {
+    return this.importsService.reprocessarTudo();
   }
 }

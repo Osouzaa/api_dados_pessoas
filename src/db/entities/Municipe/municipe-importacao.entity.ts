@@ -11,6 +11,10 @@ export class MunicipeImportacao {
   @PrimaryGeneratedColumn('uuid')
   id_municipes_importacao!: string;
 
+  @Index('IDX_MUNICIPES_IMPORTACAO_ID_LOTE')
+  @Column({ name: 'id_lote', type: 'uniqueidentifier', nullable: true })
+  id_lote!: string | null;
+
   @Column({ name: 'origem', type: 'varchar', length: 100, nullable: true })
   origem!: string | null;
 

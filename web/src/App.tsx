@@ -308,6 +308,7 @@ function DashboardFilters({
 function UploadImportBox() {
   const [file, setFile] = useState<File | null>(null);
   const [origem, setOrigem] = useState('');
+  const [tipoImportacao, setTipoImportacao] = useState('COMPLETA');
   const [loading, setLoading] = useState(false);
   const [message, setMessage] = useState('');
 
@@ -321,7 +322,7 @@ function UploadImportBox() {
     setMessage('');
 
     try {
-      const result = await uploadImportFile(file, origem);
+      const result = await uploadImportFile(file, origem, tipoImportacao);
       setMessage(
         `${result.totalImportado} importados de ${result.totalLido} registros lidos.`,
       );
@@ -338,6 +339,10 @@ function UploadImportBox() {
     <Panel title="Upload de base">
       <div className="upload-box">
         <input placeholder="Origem" value={origem} onChange={(event) => setOrigem(event.target.value.toUpperCase())} />
+        <select value={tipoImportacao} onChange={(event) => setTipoImportacao(event.target.value)}>
+          <option value="COMPLETA">Completa</option>
+          <option value="INCREMENTAL">Incremental</option>
+        </select>
         <label className="file-input">
           <Upload size={16} />
           <span>{file?.name ?? 'Selecionar arquivo'}</span>

@@ -86,12 +86,19 @@ export async function apiGet<T>(
   return response.json() as Promise<T>;
 }
 
-export async function uploadImportFile(file: File, origem: string) {
+export async function uploadImportFile(
+  file: File,
+  origem: string,
+  tipoImportacao = 'COMPLETA',
+  usuarioUpload = 'DASHBOARD',
+) {
   const formData = new FormData();
   formData.append('file', file);
   formData.append('origem', origem);
+  formData.append('tipo_importacao', tipoImportacao);
+  formData.append('usuario_upload', usuarioUpload);
 
-  const response = await fetch(`${API_BASE}/imports/upload`, {
+  const response = await fetch(`${API_BASE}/api/municipes/importacao`, {
     method: 'POST',
     body: formData,
   });

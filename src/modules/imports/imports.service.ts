@@ -3,18 +3,18 @@ import {
   Injectable,
   InternalServerErrorException,
   Logger,
+  NotFoundException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { parse } from 'csv-parse';
 import { createReadStream } from 'fs';
 import { unlink } from 'fs/promises';
 import { extname } from 'path';
-import { DataSource, Repository } from 'typeorm';
+import { DataSource, QueryRunner, Repository } from 'typeorm';
 import * as XLSX from 'xlsx';
 
 import { MunicipeImportacao } from '../../db/entities/Municipe/municipe-importacao.entity';
 import {
-  isIbirite,
   isValidCpf,
   isValidPhone,
   normalizeCep,
@@ -32,14 +32,45 @@ type ImportField =
   | 'data_nascimento'
   | 'cidade'
   | 'estado'
+  | 'tipo_logradouro'
   | 'logradouro'
   | 'numero'
   | 'bairro'
   | 'cep';
 
 type RawRow = Record<string, unknown>;
+export type TipoImportacao = 'COMPLETA' | 'INCREMENTAL';
+
+export interface ImportFileOptions {
+  origem: string;
+  tipoImportacao: TipoImportacao;
+  usuarioUpload: string;
+}
+
+export interface ProcessamentoResumo {
+  qtd_municipes_afetados: number;
+  qtd_telefones_gerados: number;
+  qtd_enderecos_gerados: number;
+  qtd_consolidados_atualizados: number;
+  total_bases_importadas: number;
+}
 
 export interface ImportUploadResult {
+  sucesso: boolean;
+  id_lote: string;
+  origem: string;
+  nome_arquivo: string;
+  tipo_importacao: TipoImportacao;
+  totalLido: number;
+  totalImportado: number;
+  totalIgnorado: number;
+  linhas_lidas: number;
+  linhas_importadas: number;
+  linhas_com_erro: number;
+  processamento: ProcessamentoResumo;
+}
+
+interface ImportCounters {
   origem: string;
   totalLido: number;
   totalImportado: number;
@@ -112,6 +143,7 @@ const FIELD_ALIASES: Record<ImportField, string[]> = {
     'no_municipio_domicilio',
   ],
   estado: ['estado', 'uf', 'sg_uf', 'uf_municipio', 'uf_residencia'],
+  tipo_logradouro: ['tipo_logradouro', 'tipo', 'tp_logradouro'],
   logradouro: [
     'logradouro',
     'endereco',
@@ -148,6 +180,7 @@ const FIELD_KEYWORDS: Record<ImportField, string[]> = {
   data_nascimento: ['nascimento', 'nasc'],
   cidade: ['cidade', 'municipio'],
   estado: ['estado', 'uf'],
+  tipo_logradouro: ['tipologradouro', 'logradourotipo'],
   logradouro: ['logradouro', 'endereco', 'rua', 'avenida'],
   numero: ['numero', 'numlogradouro', 'nrlogradouro'],
   bairro: ['bairro'],
@@ -160,6 +193,7 @@ const CSV_HEADER_LINE = 1;
 @Injectable()
 export class ImportsService {
   private readonly logger = new Logger(ImportsService.name);
+  private loteColumnsCache: Set<string> | null = null;
 
   constructor(
     @InjectRepository(MunicipeImportacao)
@@ -169,36 +203,150 @@ export class ImportsService {
 
   async importFile(
     file: Express.Multer.File,
-    origem: string,
+    options: ImportFileOptions,
   ): Promise<ImportUploadResult> {
-    const normalizedOrigin = truncate(normalizeText(origem), 100);
+    const origem = truncate(normalizeText(options.origem), 100);
+    const usuarioUpload =
+      truncate(normalizeText(options.usuarioUpload), 150) ?? 'SISTEMA';
+    const tipoImportacao = this.normalizeTipoImportacao(options.tipoImportacao);
 
-    this.logger.log(
-      `Iniciando importacao: arquivo=${file.originalname}, origem=${normalizedOrigin}`,
-    );
+    if (!origem) {
+      throw new BadRequestException('Origem da importacao nao informada.');
+    }
+
+    let idLote: string | null = null;
+    let queryRunner: QueryRunner | null = null;
 
     try {
-      const result = await this.processUploadedFile({
-        file,
-        origem: normalizedOrigin,
+      idLote = await this.createLote({
+        origem,
+        nomeArquivo: file.originalname,
+        usuarioUpload,
       });
 
-      this.logger.log(
-        `Importacao finalizada: lidas=${result.totalLido}, importadas=${result.totalImportado}, ignoradas=${result.totalIgnorado}`,
-      );
+      queryRunner = this.dataSource.createQueryRunner();
+      await queryRunner.connect();
+      await queryRunner.startTransaction();
 
-      await this.processImportedMunicipes();
+      const counters = await this.processUploadedFile({
+        file,
+        origem,
+        idLote,
+        queryRunner,
+      });
 
-      return result;
+      await this.finalizeLote(queryRunner, {
+        idLote,
+        origem,
+        qtdRegistros: counters.totalImportado,
+        tipoImportacao,
+      });
+
+      await queryRunner.commitTransaction();
+      await queryRunner.release();
+      queryRunner = null;
+
+      const processamento = await this.processImportedMunicipes();
+
+      return {
+        sucesso: true,
+        id_lote: idLote,
+        origem,
+        nome_arquivo: file.originalname,
+        tipo_importacao: tipoImportacao,
+        totalLido: counters.totalLido,
+        totalImportado: counters.totalImportado,
+        totalIgnorado: counters.totalIgnorado,
+        linhas_lidas: counters.totalLido,
+        linhas_importadas: counters.totalImportado,
+        linhas_com_erro: counters.totalIgnorado,
+        processamento,
+      };
+    } catch (error) {
+      if (queryRunner) {
+        await queryRunner.rollbackTransaction().catch(() => undefined);
+        await queryRunner.release().catch(() => undefined);
+      }
+
+      if (idLote) {
+        await this.markLoteErro(idLote, this.getErrorMessage(error));
+      }
+
+      throw error;
     } finally {
       await this.removeTemporaryFile(file);
     }
   }
 
+  async listLotes() {
+    const hasUsuarioUpload = await this.hasLoteColumn('usuario_upload');
+    const usuarioUploadSelect = hasUsuarioUpload
+      ? 'usuario_upload'
+      : 'CAST(NULL AS VARCHAR(150)) AS usuario_upload';
+
+    return this.queryRows<Record<string, unknown>>(`
+      SELECT
+        id_lote,
+        origem,
+        nome_arquivo,
+        status_lote,
+        ${usuarioUploadSelect},
+        qtd_registros,
+        data_inicio,
+        data_fim,
+        observacao
+      FROM dbo.municipes_importacao_lote
+      ORDER BY data_inicio DESC
+    `);
+  }
+
+  async getLote(idLote: string) {
+    const rows = await this.queryRows<Record<string, unknown>>(
+      `
+      SELECT TOP 1 *
+      FROM dbo.municipes_importacao_lote
+      WHERE id_lote = @0
+      `,
+      [idLote],
+    );
+
+    if (!rows[0]) {
+      throw new NotFoundException('Lote nao encontrado.');
+    }
+
+    return rows[0];
+  }
+
+  async reprocessarLote(idLote: string) {
+    await this.getLote(idLote);
+    const processamento = await this.processImportedMunicipes();
+
+    return {
+      sucesso: true,
+      id_lote: idLote,
+      processamento,
+    };
+  }
+
+  async reprocessarTudo() {
+    await this.dataSource.query(`
+      EXEC dbo.sp_processar_municipes_importacao
+        @ReprocessarTudo = 1,
+        @MarcarProcessado = 0
+    `);
+
+    return {
+      sucesso: true,
+      processamento: await this.getProcessamentoResumo(),
+    };
+  }
+
   private async processUploadedFile(params: {
     file: Express.Multer.File;
-    origem: string | null;
-  }): Promise<ImportUploadResult> {
+    origem: string;
+    idLote: string;
+    queryRunner: QueryRunner;
+  }): Promise<ImportCounters> {
     const extension = extname(params.file.originalname).toLowerCase();
 
     if (extension === '.csv') {
@@ -210,9 +358,11 @@ export class ImportsService {
 
   private async processCsvStream(params: {
     file: Express.Multer.File;
-    origem: string | null;
-  }): Promise<ImportUploadResult> {
-    const { file, origem } = params;
+    origem: string;
+    idLote: string;
+    queryRunner: QueryRunner;
+  }): Promise<ImportCounters> {
+    const { file, origem, idLote, queryRunner } = params;
     const parser = createReadStream(file.path).pipe(
       parse({
         bom: true,
@@ -247,6 +397,7 @@ export class ImportsService {
           row,
           columnMap,
           origem,
+          idLote,
           nomeArquivo: file.originalname,
           linhaOrigem: totalLido + CSV_HEADER_LINE,
         });
@@ -259,15 +410,11 @@ export class ImportsService {
         batch.push(result);
 
         if (batch.length >= BATCH_SIZE) {
-          totalImportado += await this.saveBatch(batch);
+          totalImportado += await this.saveBatch(queryRunner, batch);
           batch = [];
         }
       }
     } catch (error) {
-      if (error instanceof InternalServerErrorException) {
-        throw error;
-      }
-
       if (error instanceof BadRequestException) {
         throw error;
       }
@@ -281,11 +428,11 @@ export class ImportsService {
     }
 
     if (batch.length > 0) {
-      totalImportado += await this.saveBatch(batch);
+      totalImportado += await this.saveBatch(queryRunner, batch);
     }
 
     return {
-      origem: origem ?? '',
+      origem,
       totalLido,
       totalImportado,
       totalIgnorado,
@@ -294,9 +441,11 @@ export class ImportsService {
 
   private async processExcelFile(params: {
     file: Express.Multer.File;
-    origem: string | null;
-  }): Promise<ImportUploadResult> {
-    const { file, origem } = params;
+    origem: string;
+    idLote: string;
+    queryRunner: QueryRunner;
+  }): Promise<ImportCounters> {
+    const { file, origem, idLote, queryRunner } = params;
     const rows = this.readWorkbookRows(file);
     const columnMap = this.buildColumnMap(rows);
     this.assertUsefulColumnMap(
@@ -313,6 +462,7 @@ export class ImportsService {
         row,
         columnMap,
         origem,
+        idLote,
         nomeArquivo: file.originalname,
         linhaOrigem: index + 2,
       });
@@ -325,17 +475,17 @@ export class ImportsService {
       batch.push(result);
 
       if (batch.length >= BATCH_SIZE) {
-        totalImportado += await this.saveBatch(batch);
+        totalImportado += await this.saveBatch(queryRunner, batch);
         batch = [];
       }
     }
 
     if (batch.length > 0) {
-      totalImportado += await this.saveBatch(batch);
+      totalImportado += await this.saveBatch(queryRunner, batch);
     }
 
     return {
-      origem: origem ?? '',
+      origem,
       totalLido: rows.length,
       totalImportado,
       totalIgnorado,
@@ -348,16 +498,13 @@ export class ImportsService {
         cellDates: true,
         raw: false,
       });
-
       const firstSheetName = workbook.SheetNames[0];
 
       if (!firstSheetName) {
         throw new BadRequestException('Arquivo sem planilhas para importacao.');
       }
 
-      const worksheet = workbook.Sheets[firstSheetName];
-
-      return XLSX.utils.sheet_to_json<RawRow>(worksheet, {
+      return XLSX.utils.sheet_to_json<RawRow>(workbook.Sheets[firstSheetName], {
         defval: null,
         raw: false,
       });
@@ -378,7 +525,8 @@ export class ImportsService {
   private prepareEntityFromRow(params: {
     row: RawRow;
     columnMap: Partial<Record<ImportField, string>>;
-    origem: string | null;
+    origem: string;
+    idLote: string;
     nomeArquivo: string;
     linhaOrigem: number;
   }): MunicipeImportacao | null {
@@ -389,7 +537,7 @@ export class ImportsService {
 
       const entity = this.buildImportEntity(params);
 
-      if (!this.hasAnyRelevantData(entity)) {
+      if (!this.hasMinimumIdentityData(entity)) {
         return null;
       }
 
@@ -403,9 +551,7 @@ export class ImportsService {
   }
 
   private buildColumnMap(rows: RawRow[]): Partial<Record<ImportField, string>> {
-    const headers = this.collectHeaders(rows);
-
-    return this.buildColumnMapFromHeaders(headers);
+    return this.buildColumnMapFromHeaders(this.collectHeaders(rows));
   }
 
   private buildColumnMapFromHeaders(
@@ -461,9 +607,7 @@ export class ImportsService {
     fileName: string,
   ): void {
     const mappedFields = Object.keys(columnMap);
-    const hasCoreField = Boolean(
-      columnMap.nome || columnMap.cpf || columnMap.telefone,
-    );
+    const hasCoreField = Boolean(columnMap.nome || columnMap.cpf);
 
     this.logger.log(
       `Mapeamento do arquivo ${fileName}: ${JSON.stringify(columnMap)}`,
@@ -481,20 +625,21 @@ export class ImportsService {
   private buildImportEntity(params: {
     row: RawRow;
     columnMap: Partial<Record<ImportField, string>>;
-    origem: string | null;
+    origem: string;
+    idLote: string;
     nomeArquivo: string;
     linhaOrigem: number;
   }): MunicipeImportacao {
-    const { row, columnMap, origem, nomeArquivo, linhaOrigem } = params;
+    const { row, columnMap, origem, idLote, nomeArquivo, linhaOrigem } = params;
     const cpf = normalizeCpf(this.getMappedValue(row, columnMap, 'cpf'));
     const telefone = normalizePhone(
       this.getMappedValue(row, columnMap, 'telefone'),
     );
-    const cidade = normalizeText(this.getMappedValue(row, columnMap, 'cidade'));
     const cpfValido = isValidCpf(cpf);
     const telefoneValido = isValidPhone(telefone);
 
     return this.municipeImportacaoRepository.create({
+      id_lote: idLote,
       origem,
       nome_arquivo: truncate(nomeArquivo, 255),
       nome: truncate(
@@ -506,10 +651,17 @@ export class ImportsService {
       data_nascimento: parseDateValue(
         this.getMappedValue(row, columnMap, 'data_nascimento'),
       ),
-      cidade: truncate(cidade, 150),
+      cidade: truncate(
+        normalizeText(this.getMappedValue(row, columnMap, 'cidade')),
+        150,
+      ),
       estado: truncate(
         normalizeText(this.getMappedValue(row, columnMap, 'estado')),
         2,
+      ),
+      tipo_logradouro: truncate(
+        normalizeText(this.getMappedValue(row, columnMap, 'tipo_logradouro')),
+        80,
       ),
       logradouro: truncate(
         normalizeText(this.getMappedValue(row, columnMap, 'logradouro')),
@@ -526,48 +678,121 @@ export class ImportsService {
       cep: normalizeCep(this.getMappedValue(row, columnMap, 'cep')),
       cpf_valido: cpfValido,
       telefone_valido: telefoneValido,
-      score_confianca: this.calculateScore({
-        cpfValido,
-        telefoneValido,
-        telefone,
-        cidade,
-      }),
+      score_confianca: 0,
       status_processamento: 'PENDENTE',
       processado_mestre: false,
       linha_origem: linhaOrigem,
+      observacao: null,
     });
   }
 
-  private calculateScore(params: {
-    cpfValido: boolean;
-    telefoneValido: boolean;
-    telefone: string | null;
-    cidade: string | null;
-  }): number {
-    let score = 0;
+  private async createLote(params: {
+    origem: string;
+    nomeArquivo: string;
+    usuarioUpload: string;
+  }): Promise<string> {
+    const hasUsuarioUpload = await this.hasLoteColumn('usuario_upload');
+    const usuarioColumn = hasUsuarioUpload ? ', usuario_upload' : '';
+    const usuarioValue = hasUsuarioUpload ? ', @2' : '';
+    const queryParams = hasUsuarioUpload
+      ? [params.origem, truncate(params.nomeArquivo, 255), params.usuarioUpload]
+      : [params.origem, truncate(params.nomeArquivo, 255)];
 
-    if (params.cpfValido) {
-      score += 40;
+    const rows = await this.queryRows<{ id_lote: string }>(
+      `
+      INSERT INTO dbo.municipes_importacao_lote (
+        origem,
+        nome_arquivo,
+        status_lote,
+        qtd_registros,
+        data_inicio
+        ${usuarioColumn}
+      )
+      OUTPUT INSERTED.id_lote
+      VALUES (
+        @0,
+        @1,
+        'EM_IMPORTACAO',
+        0,
+        SYSDATETIME()
+        ${usuarioValue}
+      );
+      `,
+      queryParams,
+    );
+
+    const idLote = rows[0]?.id_lote;
+
+    if (!idLote) {
+      throw new InternalServerErrorException('Nao foi possivel criar lote.');
     }
 
-    if (params.telefoneValido) {
-      score += 30;
-    }
-
-    if (params.telefone?.startsWith('31')) {
-      score += 20;
-    }
-
-    if (isIbirite(params.cidade)) {
-      score += 10;
-    }
-
-    return score;
+    return idLote;
   }
 
-  private async saveBatch(batch: MunicipeImportacao[]): Promise<number> {
+  private async finalizeLote(
+    queryRunner: QueryRunner,
+    params: {
+      idLote: string;
+      origem: string;
+      qtdRegistros: number;
+      tipoImportacao: TipoImportacao;
+    },
+  ): Promise<void> {
+    await queryRunner.query(
+      `
+      UPDATE dbo.municipes_importacao_lote
+      SET
+        status_lote = 'ATIVO',
+        qtd_registros = @0,
+        data_fim = SYSDATETIME()
+      WHERE id_lote = @1;
+      `,
+      [params.qtdRegistros, params.idLote],
+    );
+
+    if (params.tipoImportacao === 'COMPLETA') {
+      await queryRunner.query(
+        `
+        UPDATE dbo.municipes_importacao_lote
+        SET
+          status_lote = 'SUBSTITUIDO',
+          observacao = CONCAT(
+            ISNULL(observacao, ''),
+            ' Substituido pelo lote ',
+            CONVERT(VARCHAR(36), @0),
+            ' em ',
+            CONVERT(VARCHAR(30), SYSDATETIME(), 121)
+          )
+        WHERE origem = @1
+          AND id_lote <> @0
+          AND status_lote = 'ATIVO';
+        `,
+        [params.idLote, params.origem],
+      );
+    }
+  }
+
+  private async markLoteErro(idLote: string, message: string): Promise<void> {
+    await this.dataSource.query(
+      `
+      UPDATE dbo.municipes_importacao_lote
+      SET
+        status_lote = 'ERRO',
+        data_fim = SYSDATETIME(),
+        observacao = @0
+      WHERE id_lote = @1;
+      `,
+      [truncate(message, 500), idLote],
+    );
+  }
+
+  private async saveBatch(
+    queryRunner: QueryRunner,
+    batch: MunicipeImportacao[],
+  ): Promise<number> {
     try {
-      await this.municipeImportacaoRepository.insert(batch);
+      await queryRunner.manager.insert(MunicipeImportacao, batch);
       return batch.length;
     } catch (error) {
       this.logger.error(
@@ -577,6 +802,52 @@ export class ImportsService {
         'Falha ao salvar dados importados no banco.',
       );
     }
+  }
+
+  private async processImportedMunicipes(): Promise<ProcessamentoResumo> {
+    try {
+      this.logger.log(
+        'Executando procedure dbo.sp_processar_municipes_importacao',
+      );
+      await this.dataSource.query(`
+        EXEC dbo.sp_processar_municipes_importacao
+          @ReprocessarTudo = 0,
+          @MarcarProcessado = 1
+      `);
+      this.logger.log(
+        'Procedure dbo.sp_processar_municipes_importacao finalizada',
+      );
+
+      return this.getProcessamentoResumo();
+    } catch (error) {
+      this.logger.error(
+        `Falha ao executar procedure dbo.sp_processar_municipes_importacao: ${this.getErrorMessage(error)}`,
+      );
+      throw new InternalServerErrorException(
+        'Importacao salva, mas falhou ao processar municipes importados.',
+      );
+    }
+  }
+
+  private async getProcessamentoResumo(): Promise<ProcessamentoResumo> {
+    const [row] = await this.queryRows<ProcessamentoResumo>(`
+      SELECT
+        (SELECT COUNT(1) FROM dbo.municipes_consolidado) AS qtd_municipes_afetados,
+        (SELECT COUNT(1) FROM dbo.municipes_telefone_score) AS qtd_telefones_gerados,
+        (SELECT COUNT(1) FROM dbo.municipes_endereco_score) AS qtd_enderecos_gerados,
+        (SELECT COUNT(1) FROM dbo.municipes_consolidado) AS qtd_consolidados_atualizados,
+        (SELECT COUNT(DISTINCT origem) FROM dbo.municipes_importacao_lote WHERE status_lote = 'ATIVO') AS total_bases_importadas
+    `);
+
+    return {
+      qtd_municipes_afetados: Number(row?.qtd_municipes_afetados ?? 0),
+      qtd_telefones_gerados: Number(row?.qtd_telefones_gerados ?? 0),
+      qtd_enderecos_gerados: Number(row?.qtd_enderecos_gerados ?? 0),
+      qtd_consolidados_atualizados: Number(
+        row?.qtd_consolidados_atualizados ?? 0,
+      ),
+      total_bases_importadas: Number(row?.total_bases_importadas ?? 0),
+    };
   }
 
   private getMappedValue(
@@ -621,17 +892,41 @@ export class ImportsService {
     });
   }
 
-  private hasAnyRelevantData(entity: MunicipeImportacao): boolean {
+  private hasMinimumIdentityData(entity: MunicipeImportacao): boolean {
     return Boolean(
-      entity.nome ||
-      entity.cpf ||
-      entity.telefone ||
-      entity.data_nascimento ||
-      entity.cidade ||
-      entity.logradouro ||
-      entity.bairro ||
-      entity.cep,
+      (entity.nome && entity.cpf) ||
+      (entity.nome && entity.data_nascimento) ||
+      entity.cpf,
     );
+  }
+
+  private normalizeTipoImportacao(value: TipoImportacao): TipoImportacao {
+    return value === 'INCREMENTAL' ? 'INCREMENTAL' : 'COMPLETA';
+  }
+
+  private async hasLoteColumn(columnName: string): Promise<boolean> {
+    const columns = await this.getLoteColumns();
+
+    return columns.has(columnName.toLowerCase());
+  }
+
+  private async getLoteColumns(): Promise<Set<string>> {
+    if (this.loteColumnsCache) {
+      return this.loteColumnsCache;
+    }
+
+    const rows = await this.queryRows<{ column_name: string }>(`
+      SELECT LOWER(COLUMN_NAME) AS column_name
+      FROM INFORMATION_SCHEMA.COLUMNS
+      WHERE TABLE_SCHEMA = 'dbo'
+        AND TABLE_NAME = 'municipes_importacao_lote'
+    `);
+
+    this.loteColumnsCache = new Set(
+      rows.map((row) => String(row.column_name).toLowerCase()),
+    );
+
+    return this.loteColumnsCache;
   }
 
   private getErrorMessage(error: unknown): string {
@@ -656,26 +951,12 @@ export class ImportsService {
     }
   }
 
-  private async processImportedMunicipes(): Promise<void> {
-    try {
-      this.logger.log(
-        'Executando procedure dbo.sp_processar_municipes_importacao',
-      );
-      await this.dataSource.query(`
-        EXEC dbo.sp_processar_municipes_importacao
-          @ReprocessarTudo = 0,
-          @MarcarProcessado = 1
-      `);
-      this.logger.log(
-        'Procedure dbo.sp_processar_municipes_importacao finalizada',
-      );
-    } catch (error) {
-      this.logger.error(
-        `Falha ao executar procedure dbo.sp_processar_municipes_importacao: ${this.getErrorMessage(error)}`,
-      );
-      throw new InternalServerErrorException(
-        'Importacao salva, mas falhou ao processar municipes importados.',
-      );
-    }
+  private async queryRows<T>(
+    sql: string,
+    params: unknown[] = [],
+  ): Promise<T[]> {
+    const result = (await this.dataSource.query(sql, params)) as unknown;
+
+    return Array.isArray(result) ? (result as T[]) : [];
   }
 }
