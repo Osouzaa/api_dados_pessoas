@@ -2,6 +2,7 @@ import { Module } from '@nestjs/common';
 import { ConfigModule, ConfigService } from '@nestjs/config';
 import { TypeOrmModule } from '@nestjs/typeorm';
 
+import { DashboardModule } from './modules/dashboard/dashboard.module';
 import { ImportsModule } from './modules/imports/imports.module';
 import { MunicipesModule } from './modules/municipes/municipes.module';
 
@@ -38,6 +39,7 @@ import { MunicipesModule } from './modules/municipes/municipes.module';
         },
       }),
     }),
+    DashboardModule,
     ImportsModule,
     MunicipesModule,
   ],

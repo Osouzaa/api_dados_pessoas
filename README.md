@@ -120,6 +120,57 @@ A API sobe por padrao em:
 http://localhost:3000
 ```
 
+## Dashboard web
+
+O dashboard React fica em `web/` e consome a API pelo prefixo `/api`.
+
+Em desenvolvimento, deixe a API rodando em `http://localhost:3000` e suba o
+frontend:
+
+```bash
+npm run web:dev
+```
+
+Acesse:
+
+```txt
+http://127.0.0.1:5173
+```
+
+Build de producao do frontend:
+
+```bash
+npm run web:build
+```
+
+Arquivos gerados em `dist-web/`.
+
+Para publicar o dashboard em um caminho de rede como
+`http://gestao-pessoal/dados`, gere o build assim no PowerShell:
+
+```powershell
+$env:VITE_BASE_PATH='/dados/'
+$env:VITE_API_BASE_URL='/dados'
+npm run web:build
+```
+
+Nesse modo, o frontend chama a API por `/dados/api` e o upload por
+`/dados/imports`, permitindo que o IIS faça proxy dentro do mesmo aplicativo
+virtual.
+
+Principais endpoints do dashboard:
+
+- `GET /api/dashboard/resumo`
+- `GET /api/dashboard/classificacao-telefone`
+- `GET /api/dashboard/qtd-bases-telefone`
+- `GET /api/dashboard/bairros`
+- `GET /api/dashboard/faixa-etaria`
+- `GET /api/dashboard/campanha`
+- `GET /api/dashboard/enderecos`
+- `GET /api/dashboard/municipes/:cpf`
+- `GET /api/dashboard/municipes/:cpf/telefones`
+- `GET /api/dashboard/municipes/:cpf/enderecos`
+
 ## Upload das bases
 
 Endpoint:

@@ -663,6 +663,8 @@ export class ImportsService {
       );
       await this.dataSource.query(`
         EXEC dbo.sp_processar_municipes_importacao
+          @ReprocessarTudo = 0,
+          @MarcarProcessado = 1
       `);
       this.logger.log(
         'Procedure dbo.sp_processar_municipes_importacao finalizada',

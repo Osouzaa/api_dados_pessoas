@@ -1,5 +1,6 @@
 # compiled output
 /dist
+/dist-web
 /node_modules
 /build
 
