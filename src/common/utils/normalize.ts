@@ -102,16 +102,28 @@ export function parseDateValue(value: unknown): Date | null {
   }
 
   if (value instanceof Date && !Number.isNaN(value.getTime())) {
-    return value;
+    return normalizeAcceptedDate(value);
   }
 
   if (typeof value === 'number') {
     const excelEpoch = Date.UTC(1899, 11, 30);
     const parsed = new Date(excelEpoch + value * 24 * 60 * 60 * 1000);
-    return Number.isNaN(parsed.getTime()) ? null : parsed;
+    return normalizeAcceptedDate(parsed);
   }
 
   const text = stringifyPrimitive(value).trim();
+
+  if (!text) {
+    return null;
+  }
+
+  if (/^\d+([,.]\d+)?$/.test(text)) {
+    const serial = Number(text.replace(',', '.'));
+    const excelEpoch = Date.UTC(1899, 11, 30);
+    const parsed = new Date(excelEpoch + serial * 24 * 60 * 60 * 1000);
+    return normalizeAcceptedDate(parsed);
+  }
+
   const brDate = /^(\d{1,2})\/(\d{1,2})\/(\d{4})$/.exec(text);
 
   if (brDate) {
@@ -120,11 +132,11 @@ export function parseDateValue(value: unknown): Date | null {
       Number(brDate[2]) - 1,
       Number(brDate[1]),
     );
-    return Number.isNaN(parsed.getTime()) ? null : parsed;
+    return normalizeAcceptedDate(parsed);
   }
 
   const parsed = new Date(text);
-  return Number.isNaN(parsed.getTime()) ? null : parsed;
+  return normalizeAcceptedDate(parsed);
 }
 
 export function truncate(
@@ -150,6 +162,21 @@ function calculateCpfDigit(numbers: number[], weightStart: number): number {
 
 function removeDiacritics(value: string): string {
   return value.normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+}
+
+function normalizeAcceptedDate(value: Date): Date | null {
+  if (Number.isNaN(value.getTime())) {
+    return null;
+  }
+
+  const year = value.getFullYear();
+  const currentYear = new Date().getFullYear();
+
+  if (year < 1900 || year > currentYear) {
+    return null;
+  }
+
+  return new Date(Date.UTC(year, value.getMonth(), value.getDate()));
 }
 
 function stringifyPrimitive(value: unknown): string {

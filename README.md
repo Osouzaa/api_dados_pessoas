@@ -62,7 +62,6 @@ CREATE TABLE dbo.municipes_importacao (
   data_nascimento date NULL,
   cidade varchar(150) NULL,
   estado varchar(2) NULL,
-  tipo_logradouro varchar(80) NULL,
   logradouro varchar(255) NULL,
   numero varchar(30) NULL,
   bairro varchar(150) NULL,
@@ -71,8 +70,8 @@ CREATE TABLE dbo.municipes_importacao (
   telefone_valido bit NOT NULL DEFAULT 0,
   score_confianca int NOT NULL DEFAULT 0,
   status_processamento varchar(30) NOT NULL DEFAULT 'PENDENTE',
+  processado_mestre bit NOT NULL DEFAULT 0,
   linha_origem int NULL,
-  observacao varchar(500) NULL,
   data_criacao datetime2 NOT NULL DEFAULT SYSDATETIME(),
   CONSTRAINT PK_municipes_importacao PRIMARY KEY (id_municipes_importacao)
 );
@@ -84,6 +83,27 @@ GO
 
 CREATE INDEX IDX_MUNICIPES_IMPORTACAO_TELEFONE
 ON dbo.municipes_importacao (telefone);
+GO
+```
+
+Se a tabela ja existe, garanta as colunas de processamento:
+
+```sql
+IF COL_LENGTH('dbo.municipes_importacao', 'status_processamento') IS NULL
+  ALTER TABLE dbo.municipes_importacao
+  ADD status_processamento varchar(30) NOT NULL
+    CONSTRAINT DF_municipes_importacao_status_processamento DEFAULT 'PENDENTE';
+GO
+
+IF COL_LENGTH('dbo.municipes_importacao', 'processado_mestre') IS NULL
+  ALTER TABLE dbo.municipes_importacao
+  ADD processado_mestre bit NOT NULL
+    CONSTRAINT DF_municipes_importacao_processado_mestre DEFAULT 0;
+GO
+
+UPDATE dbo.municipes_importacao
+SET status_processamento = ISNULL(status_processamento, 'PENDENTE'),
+    processado_mestre = ISNULL(processado_mestre, 0);
 GO
 ```
 
@@ -143,6 +163,20 @@ Exemplo de resposta:
   "totalIgnorado": 120
 }
 ```
+
+## Processamento por stream
+
+O upload usa arquivo temporario em disco, nao memoria. Isso evita estourar RAM em
+arquivos grandes.
+
+- CSV: processado linha a linha por stream com `csv-parse`.
+- Excel: salvo em arquivo temporario e aberto pelo `xlsx` a partir do disco.
+- Banco: registros gravados em lotes pequenos para respeitar o limite de 2100 parametros do SQL Server.
+- Ao final, o arquivo temporario e removido automaticamente.
+- Ao finalizar a importacao, executa `dbo.sp_processar_municipes_importacao`.
+
+Arquivos CSV grandes sao o melhor formato para importacoes massivas. Para bases
+Excel muito grandes, prefira exportar para CSV antes de subir.
 
 ## Como o importador trabalha
 
