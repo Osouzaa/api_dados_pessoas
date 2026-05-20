@@ -238,7 +238,7 @@ export class ImportsService {
       await this.finalizeLote(queryRunner, {
         idLote,
         origem,
-        qtdRegistros: counters.totalImportado,
+        counters,
         tipoImportacao,
       });
 
@@ -735,10 +735,25 @@ export class ImportsService {
     params: {
       idLote: string;
       origem: string;
-      qtdRegistros: number;
+      counters: ImportCounters;
       tipoImportacao: TipoImportacao;
     },
   ): Promise<void> {
+    const hasStatus = await this.hasLoteColumn('status');
+    const hasAtivo = await this.hasLoteColumn('ativo');
+    const hasTotalLido = await this.hasLoteColumn('total_lido');
+    const hasTotalImportado = await this.hasLoteColumn('total_importado');
+    const hasTotalIgnorado = await this.hasLoteColumn('total_ignorado');
+    const statusUpdate = hasStatus ? ",\n        status = 'CONCLUIDO'" : '';
+    const ativoUpdate = hasAtivo ? ',\n        ativo = 1' : '';
+    const totalLidoUpdate = hasTotalLido ? ',\n        total_lido = @2' : '';
+    const totalImportadoUpdate = hasTotalImportado
+      ? ',\n        total_importado = @3'
+      : '';
+    const totalIgnoradoUpdate = hasTotalIgnorado
+      ? ',\n        total_ignorado = @4'
+      : '';
+
     await queryRunner.query(
       `
       UPDATE dbo.municipes_importacao_lote
@@ -746,17 +761,34 @@ export class ImportsService {
         status_lote = 'ATIVO',
         qtd_registros = @0,
         data_fim = SYSDATETIME()
+        ${statusUpdate}
+        ${ativoUpdate}
+        ${totalLidoUpdate}
+        ${totalImportadoUpdate}
+        ${totalIgnoradoUpdate}
       WHERE id_lote = @1;
       `,
-      [params.qtdRegistros, params.idLote],
+      [
+        params.counters.totalImportado,
+        params.idLote,
+        params.counters.totalLido,
+        params.counters.totalImportado,
+        params.counters.totalIgnorado,
+      ],
     );
 
     if (params.tipoImportacao === 'COMPLETA') {
+      const substitutedStatusUpdate = hasStatus
+        ? ",\n          status = 'SUBSTITUIDO'"
+        : '';
+      const substitutedAtivoUpdate = hasAtivo ? ',\n          ativo = 0' : '';
+
       await queryRunner.query(
         `
         UPDATE dbo.municipes_importacao_lote
         SET
           status_lote = 'SUBSTITUIDO',
+          data_fim = SYSDATETIME(),
           observacao = CONCAT(
             ISNULL(observacao, ''),
             ' Substituido pelo lote ',
@@ -764,6 +796,8 @@ export class ImportsService {
             ' em ',
             CONVERT(VARCHAR(30), SYSDATETIME(), 121)
           )
+          ${substitutedStatusUpdate}
+          ${substitutedAtivoUpdate}
         WHERE origem = @1
           AND id_lote <> @0
           AND status_lote = 'ATIVO';
@@ -774,6 +808,11 @@ export class ImportsService {
   }
 
   private async markLoteErro(idLote: string, message: string): Promise<void> {
+    const hasStatus = await this.hasLoteColumn('status');
+    const hasAtivo = await this.hasLoteColumn('ativo');
+    const statusUpdate = hasStatus ? ",\n        status = 'ERRO'" : '';
+    const ativoUpdate = hasAtivo ? ',\n        ativo = 0' : '';
+
     await this.dataSource.query(
       `
       UPDATE dbo.municipes_importacao_lote
@@ -781,6 +820,8 @@ export class ImportsService {
         status_lote = 'ERRO',
         data_fim = SYSDATETIME(),
         observacao = @0
+        ${statusUpdate}
+        ${ativoUpdate}
       WHERE id_lote = @1;
       `,
       [truncate(message, 500), idLote],

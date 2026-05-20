@@ -27,6 +27,12 @@ import { MunicipesModule } from './modules/municipes/municipes.module';
         autoLoadEntities: true,
         synchronize: false,
         logging: configService.get<string>('DB_LOGGING', 'false') === 'true',
+        connectionTimeout: Number(
+          configService.get<string>('DB_CONNECTION_TIMEOUT_MS', '30000'),
+        ),
+        requestTimeout: Number(
+          configService.get<string>('DB_REQUEST_TIMEOUT_MS', '300000'),
+        ),
         pool: {
           max: Number(configService.get<string>('DB_POOL_MAX', '10')),
           min: Number(configService.get<string>('DB_POOL_MIN', '0')),
